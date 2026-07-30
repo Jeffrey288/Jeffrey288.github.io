@@ -1,0 +1,766 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Taiko Roll Prototype</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #111;
+      color: #fff;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      height: 100vh;
+      overflow: hidden;
+      touch-action: none;
+    }
+    canvas { display: block; width: 100%; height: 100%; }
+    #overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.88);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      z-index: 10;
+      transition: opacity 0.4s;
+    }
+    #overlay.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .panel {
+      background: #222;
+      border: 1px solid #444;
+      border-radius: 8px;
+      padding: 16px;
+      width: min(400px, 88vw);
+    }
+    .panel label { color: #aaa; font-weight: 600; display: block; margin-bottom: 8px; }
+    button.primary {
+      padding: 14px 36px;
+      font-size: 17px;
+      font-weight: 700;
+      background: #ef5350;
+      color: #fff;
+      border: none;
+      border-radius: 24px;
+      cursor: pointer;
+    }
+    button.primary:disabled { background: #555; color: #888; cursor: not-allowed; }
+    .hint { color: #888; font-size: 12px; text-align: center; max-width: 360px; line-height: 1.5; }
+    #stats {
+      position: fixed;
+      top: 8px;
+      left: 10px;
+      font-size: 13px;
+      font-family: monospace;
+      z-index: 5;
+      pointer-events: none;
+      text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+    }
+  </style>
+</head>
+<body>
+  <div id="overlay">
+    <h2 style="margin:0">Taiko Roll Prototype</h2>
+    <div class="panel">
+      <label>Load beatmap (.zip with .tja + audio)</label>
+      <input type="file" id="fileZip" accept=".zip" />
+    </div>
+    <label style="font-size:14px">
+      <input type="checkbox" id="rollAssistToggle" checked /> Roll assist (dd/kk hold + dk/kd slide)
+    </label>
+    <button class="primary" id="btnPlay" disabled>Start Game</button>
+    <p class="hint">
+      Tap drum center = DON (red), outer rim = KA (blue).<br>
+      Keyboard: F/J = Don, D/K = Ka.<br>
+      Note rendering uses the same math as <code>taiko/index.html</code> in this repo.
+    </p>
+  </div>
+  <div id="stats"></div>
+  <canvas id="gameCanvas"></canvas>
+
+  <script type="text/babel" data-presets="typescript" src="tja.ts"></script>
+
+  <script type="text/babel">
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const overlay = document.getElementById('overlay');
+    const btnPlay = document.getElementById('btnPlay');
+    const statsEl = document.getElementById('stats');
+    const rollAssistToggle = document.getElementById('rollAssistToggle');
+
+    // Repo playfield reference (taiko/index.html)
+    const REF_W = 710;
+    const JUDGE_REF = 66;
+    const UNIT_REF = 44;
+    const PF_H_REF = 80;
+
+    const JUDGE_MS = { perfect: 25, good: 50, ok: 75, bad: 100 };
+    const JUDGE_LABEL = {
+      perfect: 'どんぴしゃ', good: '良', ok: '可', bad: '不可', miss: 'ミス', roll: 'ROLL',
+    };
+
+    const COLORS = {
+      don: '#eb5038', ka: '#72d7d8', roll: '#fdb800', balloon: '#ed781b',
+      rim: '#29b6f6', rimHit: '#81d4fa', donDrum: '#ef5350', donDrumHit: '#e57373',
+    };
+
+    let audioContext;
+    let music = new Audio();
+    let isPlaying = false;
+    let playStart = -1;
+    let offset = 0;
+    let compiled = null;
+    let chart = null;
+    let rollAssist = true;
+
+    let trackHeight = 200;
+    let scale = 1;
+    let judgeX = 100;
+    let unitPx = 44;
+    let trackMidY = 100;
+    let drumCX = 0, drumCY = 0, donR = 0, kaR = 0;
+
+    let noteStates = {};
+    let stats = { perfect: 0, good: 0, ok: 0, bad: 0, miss: 0, roll: 0 };
+    let combo = 0;
+    let lastJudgement = null;
+    let judgementUntil = 0;
+
+    let activeRoll = null;
+    let lastRollAssistTime = 0;
+    let lastKeyTime = 0;
+
+    let visualDonHit = 0;
+    let visualKaHit = 0;
+    const activePointers = new Map();
+
+    function pickCourse(courses) {
+      for (const c of ['EDIT', 'ONI', 'HARD', 'NORMAL', 'EASY']) {
+        if (courses.includes(c)) return c;
+      }
+      return courses[0];
+    }
+
+    function judgeDelta(deltaSec) {
+      const ms = Math.abs(deltaSec * 1000);
+      if (ms <= JUDGE_MS.perfect) return 'perfect';
+      if (ms <= JUDGE_MS.good) return 'good';
+      if (ms <= JUDGE_MS.ok) return 'ok';
+      if (ms <= JUDGE_MS.bad) return 'bad';
+      return 'miss';
+    }
+
+    function rollRequiredHits(lengthSec) {
+      return Math.max(1, Math.ceil(lengthSec * 12));
+    }
+
+    function noteColorType(note) {
+      if (note.type === NoteType.DON || note.type === NoteType.BIG_DON) return 'don';
+      if (note.type === NoteType.KA || note.type === NoteType.BIG_KA) return 'ka';
+      return null;
+    }
+
+    function isBigNote(note) {
+      return note.type === NoteType.BIG_DON || note.type === NoteType.BIG_KA || note.type === NoteType.BIG_RENDA;
+    }
+
+    function resize() {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+      trackHeight = Math.max(140, canvas.height * 0.34);
+      scale = canvas.width / REF_W;
+      judgeX = JUDGE_REF * scale;
+      unitPx = UNIT_REF * scale;
+      trackMidY = trackHeight / 2;
+      drumCX = canvas.width / 2;
+      drumCY = trackHeight + (canvas.height - trackHeight) / 2;
+      const maxR = Math.min(canvas.width * 0.42, (canvas.height - trackHeight) * 0.44);
+      kaR = maxR;
+      donR = maxR * 0.65;
+      if (!isPlaying) drawFrame(0);
+    }
+    window.addEventListener('resize', resize);
+
+    function initAudio() {
+      if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    }
+
+    function playHitSound(type) {
+      if (!audioContext) return;
+      const osc = audioContext.createOscillator();
+      const gain = audioContext.createGain();
+      osc.connect(gain);
+      gain.connect(audioContext.destination);
+      if (type === 'don') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(160, audioContext.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.1);
+        gain.gain.setValueAtTime(1.1, audioContext.currentTime);
+      } else {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(800, audioContext.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.1);
+        gain.gain.setValueAtTime(0.8, audioContext.currentTime);
+      }
+      gain.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.12);
+      osc.start();
+      osc.stop(audioContext.currentTime + 0.12);
+    }
+
+    function getSongTime() {
+      if (!isPlaying || playStart < 0) return -0.5;
+      if (music.src && !music.paused) return music.currentTime - offset;
+      return performance.now() / 1000 - playStart;
+    }
+
+    function showJudgement(j) {
+      lastJudgement = j;
+      judgementUntil = performance.now() + 650;
+      stats[j] = (stats[j] || 0) + 1;
+      if (j === 'miss' || j === 'bad') combo = 0;
+      else combo += 1;
+      updateStats();
+    }
+
+    function updateStats() {
+      statsEl.textContent =
+        `Combo ${combo} | どんぴしゃ ${stats.perfect} 良 ${stats.good} 可 ${stats.ok} 不可 ${stats.bad} ミス ${stats.miss}` +
+        (rollAssist ? ` | ROLL ${stats.roll}` : '') +
+        (compiled?.metadata?.TITLE ? ` | ${compiled.metadata.TITLE}` : '');
+    }
+
+    function resetGame() {
+      noteStates = {};
+      stats = { perfect: 0, good: 0, ok: 0, bad: 0, miss: 0, roll: 0 };
+      combo = 0;
+      activeRoll = null;
+      lastRollAssistTime = 0;
+      lastKeyTime = 0;
+      lastJudgement = null;
+      updateStats();
+    }
+
+    function loadChartFromTja(text) {
+      compiled = compileTJA(text);
+      const course = pickCourse(Object.keys(compiled.courses));
+      chart = compiled.courses[course][1];
+      offset = compiled.metadata.OFFSET || 0;
+      resetGame();
+    }
+
+    document.getElementById('fileZip').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      btnPlay.disabled = true;
+      btnPlay.textContent = 'Extracting...';
+      try {
+        const zip = await JSZip.loadAsync(file);
+        let foundTja = false;
+        let foundAudio = false;
+        music.src = '';
+        for (const [name, entry] of Object.entries(zip.files)) {
+          if (entry.dir) continue;
+          if (name.endsWith('.tja') && !foundTja) {
+            loadChartFromTja(await entry.async('string'));
+            foundTja = true;
+          } else if (/\.(mp3|ogg|wav|m4a)$/i.test(name) && !foundAudio) {
+            music.src = URL.createObjectURL(await entry.async('blob'));
+            foundAudio = true;
+          }
+        }
+        if (foundTja && foundAudio) {
+          btnPlay.disabled = false;
+          btnPlay.textContent = 'Start Game';
+        } else {
+          btnPlay.textContent = 'Error: need .tja + audio in zip';
+        }
+      } catch (err) {
+        console.error(err);
+        btnPlay.textContent = 'Invalid ZIP';
+      }
+    });
+
+    rollAssistToggle.addEventListener('change', () => {
+      rollAssist = rollAssistToggle.checked;
+    });
+
+    function markNote(note, patch) {
+      noteStates[note.id] = { ...noteStates[note.id], ...patch };
+    }
+
+    function findNextNormalNote(songTime, wantDon) {
+      if (!chart) return null;
+      let best = null;
+      let bestD = Infinity;
+      for (const note of chart.notes) {
+        const st = noteStates[note.id];
+        if (st?.hit || st?.missed) continue;
+        if (note.type === NoteType.RENDA || note.type === NoteType.BIG_RENDA || note.type === NoteType.BALLOON) continue;
+        const want =
+          (note.type === NoteType.DON || note.type === NoteType.BIG_DON) ? wantDon :
+          (note.type === NoteType.KA || note.type === NoteType.BIG_KA) ? !wantDon : false;
+        if (!want) continue;
+        const d = Math.abs(songTime - note.hitTime);
+        if (d <= JUDGE_MS.bad / 1000 && d < bestD) {
+          best = note;
+          bestD = d;
+        }
+      }
+      return best;
+    }
+
+    function findRollStart(songTime) {
+      if (!chart) return null;
+      let best = null;
+      let bestD = Infinity;
+      for (const note of chart.notes) {
+        if (note.type !== NoteType.RENDA && note.type !== NoteType.BIG_RENDA) continue;
+        const st = noteStates[note.id];
+        if (st?.hit || st?.missed) continue;
+        const d = Math.abs(songTime - note.hitTime);
+        if (d <= JUDGE_MS.bad / 1000 && d < bestD) {
+          best = note;
+          bestD = d;
+        }
+      }
+      return best;
+    }
+
+    function hitNormalNote(note, songTime, assisted = false) {
+      const j = assisted ? 'roll' : judgeDelta(songTime - note.hitTime);
+      if (j === 'miss') return false;
+      markNote(note, { hit: true, judgement: j });
+      showJudgement(j);
+      if (assisted) playHitSound(noteColorType(note));
+      return true;
+    }
+
+    function tryRollHit(songTime, assisted = false) {
+      if (!activeRoll) return;
+      const st = noteStates[activeRoll.id];
+      if (st?.hit || st?.missed) return;
+
+      if (assisted) {
+        if (songTime - lastRollAssistTime < 1 / 12) return;
+        lastRollAssistTime = songTime;
+      }
+
+      const hits = (st?.rollHits || 0) + 1;
+      markNote(activeRoll, { rollHits: hits });
+      showJudgement(assisted ? 'roll' : 'good');
+      if (hits >= rollRequiredHits(activeRoll.length)) {
+        markNote(activeRoll, { hit: true });
+        activeRoll = null;
+        rollHits = 0;
+      }
+    }
+
+    function triggerHit(type, manual = true) {
+      playHitSound(type);
+      if (type === 'don') visualDonHit = 1;
+      else visualKaHit = 1;
+
+      if (!isPlaying) {
+        requestAnimationFrame(() => drawFrame(getSongTime()));
+        return;
+      }
+
+      const songTime = getSongTime();
+      lastKeyTime = songTime;
+      const isDon = type === 'don';
+
+      if (activeRoll) {
+        const big = activeRoll.type === NoteType.BIG_RENDA;
+        if (big && !isDon) return;
+        tryRollHit(songTime, false);
+        return;
+      }
+
+      const rollStart = findRollStart(songTime);
+      if (rollStart) {
+        const big = rollStart.type === NoteType.BIG_RENDA;
+        if (big && !isDon) return;
+        const j = judgeDelta(songTime - rollStart.hitTime);
+        if (j !== 'miss') {
+          activeRoll = rollStart;
+          markNote(rollStart, { rollHits: 1 });
+          lastRollAssistTime = songTime;
+          showJudgement(j);
+        }
+        return;
+      }
+
+      const note = findNextNormalNote(songTime, isDon);
+      if (note) {
+        hitNormalNote(note, songTime, false);
+      }
+    }
+
+  /** Roll assist for note sequences (dd/kk/dk/kd) — Gemini prototype logic */
+    function rollAssistForSequences(songTime) {
+      if (!rollAssist || !chart) return;
+
+      for (const note of chart.notes) {
+        const st = noteStates[note.id];
+        if (st?.hit || st?.missed) continue;
+        if (note.type === NoteType.RENDA || note.type === NoteType.BIG_RENDA || note.type === NoteType.BALLOON) continue;
+
+        // Note crossed the judge line recently
+        if (songTime < note.hitTime || songTime - note.hitTime > JUDGE_MS.bad / 1000) continue;
+
+        const want = noteColorType(note);
+        if (!want) continue;
+
+        let hitPointer = null;
+        for (const [, p] of activePointers) {
+          if (!p.currentColor) continue;
+          // dd/kk: hold same zone; dk/kd: pointer tracks slide via pointermove
+          if (p.currentColor === want && p.assistHits < 2) {
+            hitPointer = p;
+            break;
+          }
+        }
+        if (hitPointer) {
+          if (hitNormalNote(note, songTime, true)) {
+            hitPointer.assistHits += 1;
+          }
+        }
+      }
+    }
+
+    function rollAssistForTjaRoll(songTime) {
+      if (!rollAssist || !activeRoll) return;
+      if (songTime < activeRoll.hitTime || songTime > activeRoll.endTime) return;
+      if (songTime - lastKeyTime > 0.2) return;
+
+      const big = activeRoll.type === NoteType.BIG_RENDA;
+      let held = false;
+      for (const [, p] of activePointers) {
+        if (!p.currentColor) continue;
+        if (big && p.currentColor !== 'don') continue;
+        held = true;
+        break;
+      }
+      if (held) tryRollHit(songTime, true);
+    }
+
+    function getDrumZone(x, y) {
+      const dx = x - drumCX;
+      const dy = y - drumCY;
+      const dist = Math.hypot(dx, dy);
+      if (dist <= donR) return 'don';
+      if (dist <= kaR) return 'ka';
+      return null;
+    }
+
+    canvas.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const zone = getDrumZone(x, y);
+      if (zone) {
+        triggerHit(zone, true);
+        activePointers.set(e.pointerId, { currentColor: zone, assistHits: 0 });
+      }
+    });
+    canvas.addEventListener('pointermove', (e) => {
+      e.preventDefault();
+      if (!activePointers.has(e.pointerId)) return;
+      const rect = canvas.getBoundingClientRect();
+      const zone = getDrumZone(e.clientX - rect.left, e.clientY - rect.top);
+      activePointers.get(e.pointerId).currentColor = zone;
+    });
+    const endPtr = (e) => {
+      e.preventDefault();
+      activePointers.delete(e.pointerId);
+    };
+    canvas.addEventListener('pointerup', endPtr);
+    canvas.addEventListener('pointercancel', endPtr);
+    canvas.addEventListener('pointerout', endPtr);
+
+    window.addEventListener('keydown', (e) => {
+      if (e.repeat) return;
+      let zone = null;
+      if (e.key === 'f' || e.key === 'j') zone = 'don';
+      if (e.key === 'd' || e.key === 'k') zone = 'ka';
+      if (zone) {
+        triggerHit(zone, true);
+        activePointers.set('key_' + e.key, { currentColor: zone, assistHits: 0 });
+      }
+    });
+    window.addEventListener('keyup', (e) => {
+      activePointers.delete('key_' + e.key);
+    });
+
+    btnPlay.addEventListener('click', () => {
+      if (!chart) return;
+      initAudio();
+      audioContext.resume();
+      resetGame();
+      activePointers.clear();
+      overlay.classList.add('hidden');
+      isPlaying = true;
+      playStart = performance.now() / 1000;
+      if (music.src) {
+        music.currentTime = offset;
+        music.play().catch(() => {});
+      }
+      resize();
+      requestAnimationFrame(gameLoop);
+    });
+
+    function drawNoteCircle(cx, cy, r, fill, strokeW, alpha) {
+      ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff';
+      ctx.fill();
+      ctx.lineWidth = strokeW;
+      ctx.strokeStyle = '#000';
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.84, 0, Math.PI * 2);
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    function drawRollNote(headX, cy, tailLen, big, alpha) {
+      const headR = big ? 32.5 * scale : 25 * scale;
+      const tailH = big ? 65 * scale : 50 * scale;
+      const tailY = cy - tailH / 2;
+      const tailStart = headX + headR * 0.5;
+      const tailW = tailLen + (big ? 32.5 : 22) * scale;
+      const rad = tailH / 2;
+
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = COLORS.roll;
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 2.5 * scale;
+      ctx.beginPath();
+      ctx.moveTo(tailStart, tailY);
+      ctx.lineTo(tailStart + tailW - rad, tailY);
+      ctx.arcTo(tailStart + tailW, tailY, tailStart + tailW, tailY + rad, rad);
+      ctx.arcTo(tailStart + tailW, tailY + tailH, tailStart + tailW - rad, tailY + tailH, rad);
+      ctx.lineTo(tailStart, tailY + tailH);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      drawNoteCircle(headX, cy, headR, COLORS.roll, 2.5 * scale, 1);
+      ctx.globalAlpha = 1;
+    }
+
+    function drawFrame(songTime) {
+      ctx.fillStyle = '#222';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // Track
+      ctx.fillStyle = '#2c2b27';
+      ctx.fillRect(0, 0, canvas.width, trackHeight);
+      ctx.strokeStyle = '#444';
+      ctx.beginPath();
+      ctx.moveTo(0, trackMidY);
+      ctx.lineTo(canvas.width, trackMidY);
+      ctx.stroke();
+
+      // Judge rings (repo style)
+      const jr = 32.5 * scale;
+      const jrSmall = 25 * scale;
+      ctx.strokeStyle = '#aaa';
+      ctx.lineWidth = 2 * scale;
+      ctx.beginPath();
+      ctx.arc(judgeX, trackMidY, jr, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(judgeX, trackMidY, jrSmall, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = '#aaa';
+      ctx.beginPath();
+      ctx.arc(judgeX, trackMidY, jrSmall * 0.84, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Judgement popup
+      if (lastJudgement && performance.now() < judgementUntil) {
+        const colors = {
+          perfect: '#ffec00', good: '#fff', ok: '#a8e6ff', bad: '#ff8888', miss: '#888', roll: '#fdb800',
+        };
+        ctx.font = `bold ${22 * scale}px sans-serif`;
+        ctx.fillStyle = colors[lastJudgement] || '#fff';
+        ctx.textAlign = 'left';
+        ctx.fillText(JUDGE_LABEL[lastJudgement], judgeX + 24 * scale, trackMidY - 44 * scale);
+      }
+
+      if (chart) {
+        const ft = isPlaying ? songTime : -0.5;
+
+        // Barlines
+        for (const bar of chart.barlines) {
+          const fp = (bar.time - ft) * bar.speed;
+          const x = judgeX + fp * unitPx;
+          if (x < -10 || x > canvas.width + 10) continue;
+          ctx.fillStyle = '#aaa';
+          ctx.fillRect(x - 1, trackMidY - PF_H_REF * scale / 2, 2, PF_H_REF * scale);
+        }
+
+        // Notes — same visibility + position logic as taiko/index.html Playfield
+        const notes = [...chart.notes].reverse();
+        for (const note of notes) {
+          const st = noteStates[note.id];
+          const faded = st?.hit || st?.missed;
+          const alpha = faded ? 0.35 : 1;
+
+          let fp = (note.hitTime - ft) * note.speed;
+          const isNormal =
+            note.type === NoteType.KA || note.type === NoteType.BIG_KA ||
+            note.type === NoteType.DON || note.type === NoteType.BIG_DON;
+
+          if (isNormal) {
+            if (fp < -2 || fp > 18) continue;
+          } else if (note.type === NoteType.RENDA || note.type === NoteType.BIG_RENDA) {
+            const fpEnd = note.length * note.speed + fp;
+            if ((fp < -2 && fpEnd < -2) || (fp > 18 && fpEnd > 18)) continue;
+          } else if (note.type === NoteType.BALLOON) {
+            const fpEnd = note.length * note.speed + fp;
+            if ((fp < -2 && fpEnd < -2) || (fp > 18 && fpEnd > 18)) continue;
+          }
+
+          let x = judgeX + fp * unitPx;
+          const cy = trackMidY;
+
+          if (note.type === NoteType.DON || note.type === NoteType.KA) {
+            const r = 25 * scale;
+            const col = note.type === NoteType.DON ? COLORS.don : COLORS.ka;
+            drawNoteCircle(x, cy, r, col, 2.5 * scale, alpha);
+          } else if (note.type === NoteType.BIG_DON || note.type === NoteType.BIG_KA) {
+            const r = 32.5 * scale;
+            const col = note.type === NoteType.BIG_DON ? COLORS.don : COLORS.ka;
+            drawNoteCircle(x, cy, r, col, 2.5 * scale, alpha);
+          } else if (note.type === NoteType.RENDA || note.type === NoteType.BIG_RENDA) {
+            const big = note.type === NoteType.BIG_RENDA;
+            const tailLen = note.length * note.speed * unitPx;
+            drawRollNote(x, cy, tailLen, big, alpha);
+          } else if (note.type === NoteType.BALLOON) {
+            if (ft < note.hitTime) {
+              x = judgeX + (note.hitTime - ft) * note.speed * unitPx;
+            } else if (note.hitTime < ft && ft < note.endTime) {
+              x = judgeX;
+            } else {
+              x = judgeX + (note.endTime - ft) * note.speed * unitPx;
+            }
+            drawNoteCircle(x, cy, 25 * scale, COLORS.balloon, 2.5 * scale, alpha);
+          }
+        }
+      }
+
+      // Drum
+      ctx.save();
+      ctx.translate(drumCX, drumCY);
+      ctx.beginPath();
+      ctx.arc(0, 0, kaR, 0, Math.PI * 2);
+      ctx.fillStyle = visualKaHit > 0 ? COLORS.rimHit : COLORS.rim;
+      ctx.fill();
+      ctx.strokeStyle = '#01579b';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, donR, 0, Math.PI * 2);
+      ctx.fillStyle = visualDonHit > 0 ? COLORS.donDrumHit : COLORS.donDrum;
+      ctx.fill();
+      ctx.strokeStyle = '#b71c1c';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * kaR * 0.9, Math.sin(a) * kaR * 0.9, 5, 0, Math.PI * 2);
+        ctx.fillStyle = '#666';
+        ctx.fill();
+      }
+      ctx.restore();
+
+      if (visualDonHit > 0) visualDonHit -= 0.12;
+      if (visualKaHit > 0) visualKaHit -= 0.12;
+    }
+
+    function processMisses(songTime) {
+      if (!chart) return;
+      for (const note of chart.notes) {
+        const st = noteStates[note.id];
+        if (st?.hit || st?.missed) continue;
+
+        if (note.type === NoteType.RENDA || note.type === NoteType.BIG_RENDA) {
+          if (songTime > note.endTime + JUDGE_MS.bad / 1000) {
+            const st = noteStates[note.id];
+            const req = rollRequiredHits(note.length);
+            const hits = st?.rollHits || 0;
+            if (!st?.hit && hits < req) {
+              markNote(note, { missed: true });
+              showJudgement('miss');
+            } else if (!st?.hit) {
+              markNote(note, { hit: true });
+            }
+            if (activeRoll?.id === note.id) activeRoll = null;
+          }
+          continue;
+        }
+
+        if (songTime > note.hitTime + JUDGE_MS.bad / 1000) {
+          markNote(note, { missed: true });
+          showJudgement('miss');
+        }
+      }
+    }
+
+    function gameLoop() {
+      if (!isPlaying) return;
+      const songTime = getSongTime();
+
+      rollAssistForSequences(songTime);
+      rollAssistForTjaRoll(songTime);
+      processMisses(songTime);
+
+      drawFrame(songTime);
+
+      if (music.src && music.ended) {
+        isPlaying = false;
+        overlay.classList.remove('hidden');
+        btnPlay.textContent = 'Replay';
+        return;
+      }
+      requestAnimationFrame(gameLoop);
+    }
+
+    // Demo chart for local testing without zip
+    const DEMO_TJA = `TITLE:Roll Prototype Demo
+BPM:180
+OFFSET:0
+COURSE:EASY
+LEVEL:1
+#START
+1,2,3,4,
+1,5,0,0,0,8,
+2,6,0,0,0,8,
+1,1,1,1,
+#END
+`;
+    try {
+      loadChartFromTja(DEMO_TJA);
+      btnPlay.disabled = false;
+      btnPlay.textContent = 'Start Demo (no audio)';
+    } catch (e) {
+      console.error(e);
+    }
+
+    resize();
+  </script>
+</body>
+</html>
