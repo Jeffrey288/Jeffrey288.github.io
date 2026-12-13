@@ -1,0 +1,609 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TJA Chart Randomizer</title>
+<style>
+:root{color-scheme:light;--ink:#232938;--muted:#525e73;--line:#dce3ee;--accent:#174bad;--paper:#fff}
+*{box-sizing:border-box}
+body{margin:0;background:#f1f5fa;color:var(--ink);font:16px/1.55 system-ui,sans-serif}
+main{width:min(740px,calc(100% - 32px));margin:clamp(28px,6vw,70px) auto 56px}
+header{margin-bottom:24px}
+h1{margin:4px 0;font-size:clamp(28px,6vw,43px);letter-spacing:-.04em;line-height:1.12}
+h2{font-size:1.16rem;margin:0 0 14px}
+p{margin:6px 0 0;color:var(--muted)}
+.notes{display:flex;align-items:center;gap:6px;height:26px;margin-bottom:11px}
+.note{display:inline-block;border-radius:50%;background:#e84933;width:16px;height:16px;border:2px solid #fff;box-shadow:0 0 0 1px #c04431}
+.note.blue{background:#3684d7;box-shadow:0 0 0 1px #2867a8}
+.note.big{width:23px;height:23px}
+section{background:var(--paper);border:1px solid var(--line);border-radius:15px;padding:clamp(16px,4vw,24px);margin:12px 0}
+input,button{font:inherit}
+input[type=file]{width:100%;padding:9px;border:1px dashed #a0b1c9;border-radius:9px;background:#f8faff;color:var(--muted)}
+input::file-selector-button,button{border:1px solid #c9d6ea;background:#edf3ff;color:#123b83;font-weight:650;border-radius:7px;padding:8px 13px;cursor:pointer}
+input::file-selector-button{margin-right:9px}
+button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:default}
+button:not(:disabled):hover{filter:brightness(.94)}
+label{font-weight:650}
+.setting+.setting{margin-top:20px}
+.setting p{font-size:.88rem}
+.controls,.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
+input[type=number]{max-width:77px;border:1px solid #a6b6ce;border-radius:6px;padding:7px;color:var(--ink)}
+.slider-label{display:flex;justify-content:space-between;gap:8px}
+output{color:var(--accent);font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;margin:10px 0 0;accent-color:var(--accent)}
+.range-ends{display:flex;justify-content:space-between;color:var(--muted);font-size:.82rem}
+:focus-visible{outline:3px solid #6594ef;outline-offset:3px}
+#status{min-height:1.55em;font-size:.9rem;overflow-wrap:anywhere}
+#status[data-error=true]{color:#a42722}
+table{width:100%;border-collapse:collapse;margin-top:12px;font-variant-numeric:tabular-nums;font-size:.9rem}
+th,td{text-align:right;padding:5px 8px;border-bottom:1px solid var(--line)}
+th:first-child{text-align:left}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="notes" aria-hidden="true"><span class="note"></span><span class="note"></span><span class="note big"></span><span class="note blue"></span><span class="note blue big"></span></div>
+  <h1>TJA Chart Randomizer</h1>
+  <p>Randomize don and ka colors while keeping each hit’s size and timing.</p>
+</header>
+<section>
+  <h2>1. Upload your chart</h2>
+  <input type="file" id="file" accept=".tja,.zip" aria-label="Choose a TJA chart or ZIP">
+  <p>Choose a .tja file or a .zip containing your chart and music. Files are processed on your device.</p>
+</section>
+<section>
+  <h2>2. Set the randomization</h2>
+  <div class="setting">
+    <label for="eligible">Hits eligible to change (%)</label>
+    <div class="controls">
+      <input type="number" id="eligible" min="0" max="100" step="1" value="50" required aria-describedby="eligible-help">
+      <button type="button" data-preset="50">50%</button>
+      <button type="button" data-preset="100">100%</button>
+    </div>
+    <p id="eligible-help">Only eligible hits can flip between 1 ↔ 2 or 3 ↔ 4. Some keep their original color.</p>
+  </div>
+  <div class="setting">
+    <label class="slider-label" for="boost">Run-length distribution base <output id="boost-value" for="boost">1.7</output></label>
+    <input type="range" id="boost" min="1.1" max="2" step="0.05" value="1.7" aria-describedby="boost-help">
+    <div class="range-ends" aria-hidden="true"><span>Longer runs (1.1)</span><span>Independent colors (2.0)</span></div>
+    <p id="boost-help">For fully randomized uninterrupted hits, P(run ≥ n) = 1 / base^(n−1). Lower the base for longer runs. A gap longer than half a beat starts a new run.</p>
+  </div>
+</section>
+<section>
+  <h2>3. Generate your chart</h2>
+  <div class="setting"><label><input type="checkbox" id="hide-barlines"> Hide all barlines</label><p>Hide measure lines without changing note timing.</p></div>
+  <div class="setting">
+    <label for="count">Number of randomized versions</label>
+    <div class="controls">
+      <input type="number" id="count" min="1" max="100" step="1" value="1" required>
+      <button type="button" id="batch100">100</button>
+    </div>
+    <p>Multiple versions are downloaded together in one ZIP. Music in an uploaded ZIP is included only once.</p>
+  </div>
+  <div class="actions">
+    <button type="button" id="generate" class="primary" disabled>Randomize</button>
+    <button type="button" id="download" disabled>Download</button>
+  </div>
+  <p id="status" role="status" aria-live="polite">Choose a file to start.</p>
+  <table id="stats" hidden>
+    <thead><tr><th scope="col">Run length</th><th scope="col">Original</th><th scope="col">Randomized</th></tr></thead>
+    <tbody></tbody>
+  </table>
+</section>
+</main>
+<script>
+"use strict";
+
+const flip = {1: "2", 2: "1", 3: "4", 4: "3"};
+const colorOf = note => note === "1" || note === "3" ? 0 : 1;
+const runLengths = ["1", "2", "3", "4", "5", "6", "7+"];
+
+function byteString(bytes) {
+  const parts = [];
+  for (let start = 0; start < bytes.length; start += 8192) {
+    parts.push(String.fromCharCode(...bytes.subarray(start, start + 8192)));
+  }
+  return parts.join("");
+}
+
+function notePhrases(source) {
+  const phrases = [];
+  let phrase = [];
+  let measure = [];
+  let measureBeats = 4;
+  let branchMeasureBeats = 4;
+  let active = false;
+  let chartCount = 0;
+  let beat = 0;
+  let previousBeat = -Infinity;
+
+  function cut() {
+    if (phrase.length) phrases.push(phrase);
+    phrase = [];
+    previousBeat = -Infinity;
+  }
+
+  function finishMeasure() {
+    const slots = measure.filter(({note}) => note !== "delay").length;
+    let index = 0;
+    for (const {note, offset} of measure) {
+      if (note === "delay") {
+        cut();
+        continue;
+      }
+      if (flip[note]) {
+        const at = beat + measureBeats * index / slots;
+        if (at - previousBeat > 0.50000001) cut();
+        phrase.push({note, offset});
+        previousBeat = at;
+      } else if (note !== "0") {
+        cut();
+      }
+      index++;
+    }
+    measure = [];
+    beat += measureBeats;
+  }
+
+  for (const match of source.matchAll(/[^\r\n]+/g)) {
+    const line = match[0].split("//", 1)[0];
+    const clean = line.replace(/^\xEF\xBB\xBF/, "").trim();
+    const [command, argument] = clean.toUpperCase().split(/\s+/, 2);
+
+    if (command === "#START") {
+      if (active) throw new Error("Found #START before the previous chart ended.");
+      active = true;
+      chartCount++;
+      beat = 0;
+      measureBeats = 4;
+      branchMeasureBeats = 4;
+      continue;
+    }
+    if (!active) continue;
+
+    switch (command) {
+      case "#END":
+        if (measure.length) finishMeasure();
+        cut();
+        active = false;
+        continue;
+      case "#MEASURE": {
+        const ratio = clean.slice(command.length).match(/^\s*(\d+)\s*\/\s*(\d+)/);
+        if (ratio && Number(ratio[1]) > 0 && Number(ratio[2]) > 0) {
+          measureBeats = 4 * Number(ratio[1]) / Number(ratio[2]);
+        }
+        continue;
+      }
+      case "#BRANCHSTART":
+        cut();
+        branchMeasureBeats = measureBeats;
+        continue;
+      case "#N":
+      case "#E":
+      case "#M":
+        cut();
+        measureBeats = branchMeasureBeats;
+        continue;
+      case "#BRANCHEND":
+        cut();
+        continue;
+      case "#DELAY": {
+        const seconds = Number(argument);
+        if (seconds > 0 && measure.length) measure.push({note: "delay", offset: -1});
+        else if (seconds > 0) cut();
+        continue;
+      }
+    }
+
+    if (!/^[\dA-Z,\t ]+$/i.test(line) || !/[\d,]/.test(line)) continue;
+    for (const token of line.matchAll(/[\dA-Z,]/gi)) {
+      if (token[0] === ",") finishMeasure();
+      else measure.push({note: token[0], offset: match.index + token.index});
+    }
+  }
+  if (active) throw new Error("The chart is missing #END.");
+  if (!chartCount) throw new Error("No #START / #END chart was found.");
+  return phrases;
+}
+
+function randomizeChart(bytes, eligibility, boost, random = Math.random) {
+  const phrases = notePhrases(byteString(bytes));
+  const notes = phrases.reduce((sum, phrase) => sum + phrase.length, 0);
+  let picks = Math.round(notes * eligibility / 100);
+  const eligible = picks;
+  let remaining = notes;
+  let changed = 0;
+  const before = Array(7).fill(0);
+  const after = Array(7).fill(0);
+  const result = bytes.slice();
+  const continueChance = 1 / boost;
+
+  for (const phrase of phrases) {
+    let oldColor = -1;
+    let newColor = -1;
+    let oldRun = 0;
+    let newRun = 0;
+
+    for (const {note, offset} of phrase) {
+      const original = colorOf(note);
+      let chosen = original;
+      if (picks > 0 && (picks === remaining || random() < picks / remaining)) {
+        picks--;
+        chosen = newRun ? (random() < continueChance ? newColor : 1 - newColor) : (random() < 0.5 ? 0 : 1);
+      }
+      remaining--;
+      if (chosen !== original) {
+        result[offset] = flip[note].charCodeAt(0);
+        changed++;
+      }
+      if (oldRun && original !== oldColor) {
+        before[Math.min(oldRun, 7) - 1]++;
+        oldRun = 0;
+      }
+      if (newRun && chosen !== newColor) {
+        after[Math.min(newRun, 7) - 1]++;
+        newRun = 0;
+      }
+      oldColor = original;
+      newColor = chosen;
+      oldRun++;
+      newRun++;
+    }
+    before[Math.min(oldRun, 7) - 1]++;
+    after[Math.min(newRun, 7) - 1]++;
+  }
+
+  return {bytes: result, notes, eligible, changed, before, after};
+}
+
+const crcTable = Uint32Array.from({length: 256}, (_, value) => {
+  for (let bit = 0; bit < 8; bit++) {
+    value = (value >>> 1) ^ ((value & 1) ? 0xedb88320 : 0);
+  }
+  return value;
+});
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+const viewOf = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+function openZip(bytes) {
+  const view = viewOf(bytes);
+  const u16 = offset => view.getUint16(offset, true);
+  const u32 = offset => view.getUint32(offset, true);
+  let end = bytes.length - 22;
+  const lower = Math.max(0, end - 65535);
+  while (end >= lower && (u32(end) !== 0x06054b50 || end + 22 + u16(end + 20) !== bytes.length)) end--;
+  if (end < lower) throw new Error("The file is not a valid ZIP.");
+  const count = u16(end + 10);
+  const start = u32(end + 16);
+  const directoryEnd = start + u32(end + 12);
+  if (u16(end + 4) || u16(end + 6) || u16(end + 8) !== count || count === 65535 || directoryEnd !== end) {
+    throw new Error("Use a standard ZIP archive. Split archives and ZIP64 are unsupported.");
+  }
+
+  let cursor = start;
+  const entries = [];
+  for (let index = 0; index < count; index++) {
+    if (cursor + 46 > end || u32(cursor) !== 0x02014b50) throw new Error("The ZIP directory is damaged.");
+    const nameSize = u16(cursor + 28);
+    const next = cursor + 46 + nameSize + u16(cursor + 30) + u16(cursor + 32);
+    const offset = u32(cursor + 42);
+    const size = u32(cursor + 20);
+    const rawSize = u32(cursor + 24);
+    if (next > end || offset + 30 > start || u32(offset) !== 0x04034b50 || size === 0xffffffff || rawSize === 0xffffffff) {
+      throw new Error("The ZIP entry is damaged or uses ZIP64.");
+    }
+    const dataStart = offset + 30 + u16(offset + 26) + u16(offset + 28);
+    if (dataStart + size > start) throw new Error("The ZIP entry is truncated.");
+    const name = byteString(bytes.subarray(cursor + 46, cursor + 46 + nameSize));
+    const isChart = /\.tja$/i.test(name) && !/(^|\/)__MACOSX\/|(^|\/)\._/.test(name);
+    entries.push({
+      central: bytes.subarray(cursor, next), offset, dataStart, size, rawSize, isChart,
+      flags: u16(cursor + 8), method: u16(cursor + 10), crc: u32(cursor + 16)
+    });
+    cursor = next;
+  }
+
+  if (cursor !== end) throw new Error("The ZIP directory uses an unsupported format.");
+  const localEntries = [...entries].sort((a, b) => a.offset - b.offset);
+  localEntries.forEach((entry, index) => {
+    entry.end = localEntries[index + 1]?.offset ?? start;
+    if (entry.dataStart + entry.size > entry.end) throw new Error("The ZIP entries overlap.");
+  });
+  return {bytes, entries, localEntries, end: bytes.subarray(end), prefixEnd: localEntries[0]?.offset ?? start};
+}
+
+async function readChartEntry(archive, entry) {
+  if (entry.flags & 1) throw new Error("Password-protected TJA entries are unsupported.");
+  let bytes = archive.bytes.subarray(entry.dataStart, entry.dataStart + entry.size);
+  if (entry.method === 8) {
+    if (typeof DecompressionStream === "undefined") {
+      throw new Error("This browser cannot read compressed ZIPs. Extract the .tja first.");
+    }
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  } else if (entry.method !== 0) {
+    throw new Error("This ZIP uses an unsupported compression method. Extract the .tja first.");
+  }
+  if (bytes.length !== entry.rawSize || crc32(bytes) !== entry.crc) throw new Error("A TJA entry failed the ZIP integrity check.");
+  return bytes;
+}
+
+function rebuildZip(archive, replacements) {
+  const parts = [archive.bytes.subarray(0, archive.prefixEnd)];
+  const directory = new Map();
+  let offset = archive.prefixEnd;
+
+  for (const entry of archive.localEntries) {
+    const central = entry.central.slice();
+    const centralView = viewOf(central);
+    centralView.setUint32(42, offset, true);
+    directory.set(entry, central);
+    const chart = replacements.get(entry);
+    if (!chart) {
+      const original = archive.bytes.subarray(entry.offset, entry.end);
+      parts.push(original);
+      offset += original.length;
+      continue;
+    }
+
+    const header = archive.bytes.slice(entry.offset, entry.dataStart);
+    const headerView = viewOf(header);
+    const crc = crc32(chart);
+    const flags = entry.flags & ~0x000e;
+    headerView.setUint16(6, flags, true);
+    headerView.setUint16(8, 0, true);
+    headerView.setUint32(14, crc, true);
+    headerView.setUint32(18, chart.length, true);
+    headerView.setUint32(22, chart.length, true);
+    centralView.setUint16(8, flags, true);
+    centralView.setUint16(10, 0, true);
+    centralView.setUint32(16, crc, true);
+    centralView.setUint32(20, chart.length, true);
+    centralView.setUint32(24, chart.length, true);
+    parts.push(header, chart);
+    offset += header.length + chart.length;
+  }
+
+  const records = archive.entries.map(entry => directory.get(entry));
+  const size = records.reduce((sum, record) => sum + record.length, 0);
+  if (offset + size >= 0xffffffff) throw new Error("The resulting ZIP is too large.");
+  const end = archive.end.slice();
+  viewOf(end).setUint32(12, size, true);
+  viewOf(end).setUint32(16, offset, true);
+  return new Blob([...parts, ...records, end], {type: "application/zip"});
+}
+
+// Construct a ZIP with original non-chart entries and independently generated charts.
+function batchZip(archive, generated) {
+  const parts = [], records = [];
+  let offset = 0;
+  function append(local, central) {
+    viewOf(central).setUint32(42, offset, true);
+    records.push(central);
+    parts.push(...local);
+    offset += local.reduce((sum, part) => sum + part.length, 0);
+  }
+  if (archive) {
+    for (const entry of archive.localEntries) {
+      if (!entry.isChart) append([archive.bytes.subarray(entry.offset, entry.end)], entry.central.slice());
+    }
+  }
+  for (const {name, bytes, flags} of generated) {
+    const local = new Uint8Array(30 + name.length);
+    const central = new Uint8Array(46 + name.length);
+    const l = viewOf(local), c = viewOf(central);
+    const crc = crc32(bytes);
+    l.setUint32(0, 0x04034b50, true); l.setUint16(4, 20, true);
+    l.setUint16(6, flags, true); l.setUint32(14, crc, true);
+    l.setUint32(18, bytes.length, true); l.setUint32(22, bytes.length, true);
+    l.setUint16(26, name.length, true); local.set(name, 30);
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true);
+    c.setUint16(8, flags, true); c.setUint32(16, crc, true);
+    c.setUint32(20, bytes.length, true); c.setUint32(24, bytes.length, true);
+    c.setUint16(28, name.length, true); central.set(name, 46);
+    append([local, bytes], central);
+  }
+  const size = records.reduce((sum, record) => sum + record.length, 0);
+  if (records.length >= 65535 || offset + size >= 0xffffffff) throw new Error("Batch ZIP is too large.");
+  const end = new Uint8Array(22), e = viewOf(end);
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, records.length, true);
+  e.setUint16(10, records.length, true); e.setUint32(12, size, true); e.setUint32(16, offset, true);
+  return new Blob([...parts, ...records, end], {type:"application/zip"});
+}
+
+function numberedTitle(bytes, index) {
+  // Operate on raw bytes so UTF-8 and Shift-JIS titles are preserved.
+  const number = String(index).padStart(3, "0");
+  const source = byteString(bytes);
+  const numbered = source.replace(/^(\s*(?:\xEF\xBB\xBF)?TITLE(?:[A-Z]{2})?\s*:[ \t]*)([^\r\n]*)/gmi,
+    (_, prefix, title) => {
+      const commentAt = title.indexOf("//");
+      const value = commentAt < 0 ? title : title.slice(0, commentAt);
+      const comment = commentAt < 0 ? "" : title.slice(commentAt);
+      return prefix + value.trimEnd() + " [" + number + "]" + (comment ? " " + comment : "");
+    });
+  return Uint8Array.from(numbered, c => c.charCodeAt(0));
+}
+
+function variantName(name, index) {
+  const suffix = new TextEncoder().encode("-randomized-" + String(index).padStart(3, "0") + ".tja");
+  const out = new Uint8Array(name.length - 4 + suffix.length);
+  out.set(name.subarray(0, name.length - 4));
+  out.set(suffix, name.length - 4);
+  return out;
+}
+
+function hideBarlines(bytes) {
+  const source = byteString(bytes);
+  const result = source.replace(/^[ \t]*#BARLINEON(?=[ \t\r\n]|$)/gmi, "#BARLINEOFF")
+    .replace(/^([ \t]*#START(?:[ \t][^\r\n]*)?)(\r\n|\n|\r)/gmi, "$1$2#BARLINEOFF$2");
+  return Uint8Array.from(result, c => c.charCodeAt(0));
+}
+
+const hideBarlinesInput = document.getElementById("hide-barlines");
+const fileInput = document.getElementById("file");
+const eligibleInput = document.getElementById("eligible");
+const countInput = document.getElementById("count");
+const batch100 = document.getElementById("batch100");
+const boostInput = document.getElementById("boost");
+const boostValue = document.getElementById("boost-value");
+const generateButton = document.getElementById("generate");
+const downloadButton = document.getElementById("download");
+const status = document.getElementById("status");
+const table = document.getElementById("stats");
+let outputFile;
+let busy = false;
+
+function report(message, error = false) {
+  status.textContent = message;
+  status.dataset.error = String(error);
+}
+
+function clearResult() {
+  outputFile = undefined;
+  downloadButton.disabled = true;
+  table.hidden = true;
+}
+
+function settingsChanged() {
+  boostValue.value = Number(boostInput.value).toFixed(2).replace(/0$/, "");
+  clearResult();
+  if (fileInput.files.length) report("Ready to randomize " + fileInput.files[0].name + ".");
+}
+
+fileInput.addEventListener("change", () => {
+  generateButton.disabled = !fileInput.files.length;
+  settingsChanged();
+  if (!fileInput.files.length) report("Choose a file to start.");
+});
+eligibleInput.addEventListener("input", settingsChanged);
+boostInput.addEventListener("input", settingsChanged);
+countInput.addEventListener("input", settingsChanged);
+hideBarlinesInput.addEventListener("change", settingsChanged);
+batch100.addEventListener("click", () => { countInput.value = 100; settingsChanged(); });
+const presets = document.querySelectorAll("[data-preset]");
+for (const button of presets) {
+  button.addEventListener("click", () => {
+    eligibleInput.value = button.dataset.preset;
+    settingsChanged();
+  });
+}
+
+function showResults(results) {
+  const total = key => results.reduce((sum, result) => sum + result[key], 0);
+  report(total("changed").toLocaleString() + " of " + total("notes").toLocaleString() +
+    " hits changed · " + total("eligible").toLocaleString() + " eligible.");
+  const rows = runLengths.map((length, index) => {
+    const row = document.createElement("tr");
+    const label = document.createElement("th");
+    label.scope = "row";
+    label.textContent = length;
+    row.append(label);
+    for (const key of ["before", "after"]) {
+      const cell = document.createElement("td");
+      cell.textContent = results.reduce((sum, result) => sum + result[key][index], 0).toLocaleString();
+      row.append(cell);
+    }
+    return row;
+  });
+  table.tBodies[0].replaceChildren(...rows);
+  table.hidden = false;
+}
+
+generateButton.addEventListener("click", async () => {
+  const file = fileInput.files[0];
+  if (!file || busy || !eligibleInput.reportValidity() || !countInput.reportValidity()) return;
+  clearResult();
+  busy = true;
+  for (const control of [fileInput, eligibleInput, boostInput, countInput, batch100, hideBarlinesInput, generateButton, ...presets]) control.disabled = true;
+  report("Randomizing…");
+  const eligibility = eligibleInput.valueAsNumber;
+  const boost = boostInput.valueAsNumber;
+  const count = countInput.valueAsNumber;
+  const hide = hideBarlinesInput.checked;
+  const finalize = bytes => hide ? hideBarlines(bytes) : bytes;
+
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const results = [];
+    let blob;
+    if (count > 1) {
+      const archive = /\.zip$/i.test(file.name) ? openZip(bytes) : null;
+      const sources = [];
+      if (archive) {
+        for (const entry of archive.entries.filter(entry => entry.isChart)) {
+          const name = entry.central.subarray(46, 46 + viewOf(entry.central).getUint16(28, true));
+          sources.push({name, flags: entry.flags & 0x800, bytes: await readChartEntry(archive, entry)});
+        }
+      } else if (/\.tja$/i.test(file.name)) {
+        sources.push({name: new TextEncoder().encode(file.name), flags: 0x800, bytes});
+      }
+      if (!sources.length) throw new Error("No .tja charts found.");
+      const generated = [];
+      for (let i = 1; i <= count; i++) {
+        for (const source of sources) {
+          const result = randomizeChart(source.bytes, eligibility, boost);
+          results.push(result);
+          generated.push({name: variantName(source.name, i), flags: source.flags, bytes: finalize(numberedTitle(result.bytes, i))});
+        }
+        if (i % 5 === 0 || i === count) {
+          report("Generating version " + i + " / " + count + "…");
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+      }
+      blob = batchZip(archive, generated);
+    } else if (/\.zip$/i.test(file.name)) {
+      const archive = openZip(bytes);
+      const replacements = new Map();
+      for (const entry of archive.entries.filter(entry => entry.isChart)) {
+        const chart = await readChartEntry(archive, entry);
+        const result = randomizeChart(chart, eligibility, boost);
+        results.push(result);
+        if (result.changed || hide) replacements.set(entry, finalize(result.bytes));
+      }
+      if (!results.length) throw new Error("The ZIP contains no .tja files.");
+      blob = replacements.size ? rebuildZip(archive, replacements) : file;
+    } else if (/\.tja$/i.test(file.name)) {
+      const result = randomizeChart(bytes, eligibility, boost);
+      results.push(result);
+      blob = new Blob([finalize(result.bytes)], {type: "application/octet-stream"});
+    } else {
+      throw new Error("Choose a .tja or .zip file.");
+    }
+    if (!results.some(result => result.notes)) throw new Error("The chart contains no hits numbered 1, 2, 3 or 4.");
+    outputFile = {blob, name: count > 1 ? file.name.replace(/\.[^.]+$/, "-randomized-" + count + ".zip") : file.name.replace(/(\.[^.]+)$/, "-randomized$1")};
+    showResults(results);
+    if (count > 1) status.textContent = count + " versions generated · " + results.length + " charts · " + status.textContent;
+    downloadButton.disabled = false;
+  } catch (error) {
+    report(error.message || "The chart could not be randomized.", true);
+  } finally {
+    busy = false;
+    for (const control of [fileInput, eligibleInput, boostInput, countInput, batch100, hideBarlinesInput, generateButton, ...presets]) control.disabled = false;
+  }
+});
+
+downloadButton.addEventListener("click", () => {
+  if (!outputFile) return;
+  const url = URL.createObjectURL(outputFile.blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = outputFile.name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+});
+</script>
+</body>
+</html>
