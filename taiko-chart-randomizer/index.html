@@ -72,6 +72,12 @@ th:first-child{text-align:left}
     <div class="range-ends" aria-hidden="true"><span>Longer runs (1.1)</span><span>Independent colors (2.0)</span></div>
     <p id="boost-help">For fully randomized uninterrupted hits, P(run ≥ n) = 1 / base^(n−1). Lower the base for longer runs. A gap longer than half a beat starts a new run.</p>
   </div>
+  <div class="setting">
+    <label class="slider-label" for="single">Single-note suppression <output id="single-value" for="single">0%</output></label>
+    <input type="range" id="single" min="0" max="100" step="1" value="0">
+    <div class="range-ends"><span>Normal</span><span>Almost no singles</span></div>
+    <p>Penalizes isolated same-color hits, including at the ends of phrases. 100% makes them almost impossible unless fixed notes or rhythmic gaps force them.</p>
+  </div>
 </section>
 <section>
   <h2>3. Generate your chart</h2>
@@ -210,7 +216,40 @@ function notePhrases(source) {
   return phrases;
 }
 
-function randomizeChart(bytes, eligibility, boost, random = Math.random) {
+// Sample the entire phrase conditioned on frozen colors and a penalty for singleton runs.
+function sampleColors(phrase, free, continuation, suppression, random) {
+  const n = phrase.length;
+  const penalty = Math.max(0.001, 1 - suppression / 100);
+  // State: color * 2 + (run length >= 2 ? 1 : 0).
+  const suffix = new Float64Array((n + 1) * 4);
+  for (let state = 0; state < 4; state++) suffix[n*4 + state] = state % 2 ? 1 : penalty;
+  const allowed = (i, c) => free[i] || colorOf(phrase[i].note) === c;
+  for (let i = n - 1; i >= 1; i--) {
+    let scale = 0;
+    for (let state = 0; state < 4; state++) {
+      const c = state >> 1;
+      const stay = allowed(i,c) ? continuation * suffix[(i+1)*4 + c*2+1] : 0;
+      const turn = allowed(i,1-c) ? (1-continuation) * (state%2 ? 1 : penalty) * suffix[(i+1)*4 + (1-c)*2] : 0;
+      suffix[i*4+state] = stay + turn;
+      scale = Math.max(scale, stay + turn);
+    }
+    if (scale) for (let state = 0; state < 4; state++) suffix[i*4+state] /= scale;
+  }
+  const first = [0,1].map(c => allowed(0,c) ? suffix[4+c*2] : 0);
+  let c = random() * (first[0]+first[1]) < first[0] ? 0 : 1;
+  let state = c*2;
+  const colors = [c];
+  for (let i=1; i<n; i++) {
+    const stay = allowed(i,c) ? continuation * suffix[(i+1)*4 + c*2+1] : 0;
+    const turn = allowed(i,1-c) ? (1-continuation) * (state%2 ? 1 : penalty) * suffix[(i+1)*4 + (1-c)*2] : 0;
+    if (random() * (stay+turn) < stay) state = c*2+1;
+    else { c=1-c; state=c*2; }
+    colors.push(c);
+  }
+  return colors;
+}
+
+function randomizeChart(bytes, eligibility, boost, suppression = 0, random = Math.random) {
   const phrases = notePhrases(byteString(bytes));
   const notes = phrases.reduce((sum, phrase) => sum + phrase.length, 0);
   let picks = Math.round(notes * eligibility / 100);
@@ -228,14 +267,19 @@ function randomizeChart(bytes, eligibility, boost, random = Math.random) {
     let oldRun = 0;
     let newRun = 0;
 
-    for (const {note, offset} of phrase) {
+    const free = phrase.map(() => {
+      const pick = picks > 0 && (picks === remaining || random() < picks / remaining);
+      if (pick) picks--;
+      remaining--;
+      return pick;
+    });
+    const colors = suppression > 0 ? sampleColors(phrase, free, continueChance, suppression, random) : null;
+    for (let i=0; i<phrase.length; i++) {
+      const {note, offset} = phrase[i];
       const original = colorOf(note);
       let chosen = original;
-      if (picks > 0 && (picks === remaining || random() < picks / remaining)) {
-        picks--;
-        chosen = newRun ? (random() < continueChance ? newColor : 1 - newColor) : (random() < 0.5 ? 0 : 1);
-      }
-      remaining--;
+      if (colors) chosen = colors[i];
+      else if (free[i]) chosen = newRun ? (random() < continueChance ? newColor : 1-newColor) : (random() < 0.5 ? 0 : 1);
       if (chosen !== original) {
         result[offset] = flip[note].charCodeAt(0);
         changed++;
@@ -455,6 +499,8 @@ const fileInput = document.getElementById("file");
 const eligibleInput = document.getElementById("eligible");
 const countInput = document.getElementById("count");
 const batch100 = document.getElementById("batch100");
+const singleInput = document.getElementById("single");
+const singleValue = document.getElementById("single-value");
 const boostInput = document.getElementById("boost");
 const boostValue = document.getElementById("boost-value");
 const generateButton = document.getElementById("generate");
@@ -476,6 +522,7 @@ function clearResult() {
 }
 
 function settingsChanged() {
+  singleValue.value = singleInput.value + "%";
   boostValue.value = Number(boostInput.value).toFixed(2).replace(/0$/, "");
   clearResult();
   if (fileInput.files.length) report("Ready to randomize " + fileInput.files[0].name + ".");
@@ -488,6 +535,7 @@ fileInput.addEventListener("change", () => {
 });
 eligibleInput.addEventListener("input", settingsChanged);
 boostInput.addEventListener("input", settingsChanged);
+singleInput.addEventListener("input", settingsChanged);
 countInput.addEventListener("input", settingsChanged);
 hideBarlinesInput.addEventListener("change", settingsChanged);
 batch100.addEventListener("click", () => { countInput.value = 100; settingsChanged(); });
@@ -525,10 +573,11 @@ generateButton.addEventListener("click", async () => {
   if (!file || busy || !eligibleInput.reportValidity() || !countInput.reportValidity()) return;
   clearResult();
   busy = true;
-  for (const control of [fileInput, eligibleInput, boostInput, countInput, batch100, hideBarlinesInput, generateButton, ...presets]) control.disabled = true;
+  for (const control of [fileInput, eligibleInput, boostInput, singleInput, countInput, batch100, hideBarlinesInput, generateButton, ...presets]) control.disabled = true;
   report("Randomizing…");
   const eligibility = eligibleInput.valueAsNumber;
   const boost = boostInput.valueAsNumber;
+  const suppression = singleInput.valueAsNumber;
   const count = countInput.valueAsNumber;
   const hide = hideBarlinesInput.checked;
   const finalize = bytes => hide ? hideBarlines(bytes) : bytes;
@@ -552,7 +601,7 @@ generateButton.addEventListener("click", async () => {
       const generated = [];
       for (let i = 1; i <= count; i++) {
         for (const source of sources) {
-          const result = randomizeChart(source.bytes, eligibility, boost);
+          const result = randomizeChart(source.bytes, eligibility, boost, suppression);
           results.push(result);
           generated.push({name: variantName(source.name, i), flags: source.flags, bytes: finalize(numberedTitle(result.bytes, i))});
         }
@@ -567,14 +616,14 @@ generateButton.addEventListener("click", async () => {
       const replacements = new Map();
       for (const entry of archive.entries.filter(entry => entry.isChart)) {
         const chart = await readChartEntry(archive, entry);
-        const result = randomizeChart(chart, eligibility, boost);
+        const result = randomizeChart(chart, eligibility, boost, suppression);
         results.push(result);
         if (result.changed || hide) replacements.set(entry, finalize(result.bytes));
       }
       if (!results.length) throw new Error("The ZIP contains no .tja files.");
       blob = replacements.size ? rebuildZip(archive, replacements) : file;
     } else if (/\.tja$/i.test(file.name)) {
-      const result = randomizeChart(bytes, eligibility, boost);
+      const result = randomizeChart(bytes, eligibility, boost, suppression);
       results.push(result);
       blob = new Blob([finalize(result.bytes)], {type: "application/octet-stream"});
     } else {
@@ -589,7 +638,7 @@ generateButton.addEventListener("click", async () => {
     report(error.message || "The chart could not be randomized.", true);
   } finally {
     busy = false;
-    for (const control of [fileInput, eligibleInput, boostInput, countInput, batch100, hideBarlinesInput, generateButton, ...presets]) control.disabled = false;
+    for (const control of [fileInput, eligibleInput, boostInput, singleInput, countInput, batch100, hideBarlinesInput, generateButton, ...presets]) control.disabled = false;
   }
 });
 
