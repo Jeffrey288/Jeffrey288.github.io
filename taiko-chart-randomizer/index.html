@@ -81,6 +81,19 @@ th:first-child{text-align:left}
 </section>
 <section>
   <h2>3. Generate your chart</h2>
+  <div class="setting">
+    <label><input type="checkbox" id="speed-sweep"> Generate at multiple playback speeds</label>
+    <div id="speed-options" hidden>
+      <div class="controls">
+        <label>Start × <input id="speed-start" type="number" min="0.5" max="2" step="0.01" value="1.00"></label>
+        <label>End × <input id="speed-end" type="number" min="0.5" max="2" step="0.01" value="1.20"></label>
+        <label>Step × <input id="speed-step" type="number" min="0.01" max="1" step="0.01" value="0.05"></label>
+      </div>
+      <p id="speed-plan"></p>
+      <p>Tempo, offsets, delays and audio are adjusted together. Audio is resampled to WAV (pitch changes). For a standalone TJA, optionally select its music below; otherwise use a ZIP containing the music.</p>
+      <input id="speed-audio" type="file" accept="audio/*,.ogg,.wav,.mp3,.flac">
+    </div>
+  </div>
   <div class="setting"><label><input type="checkbox" id="hide-barlines"> Hide all barlines</label><p>Hide measure lines without changing note timing.</p></div>
   <div class="setting">
     <label for="count">Number of randomized versions</label>
@@ -465,9 +478,9 @@ function batchZip(archive, generated) {
   return new Blob([...parts, ...records, end], {type:"application/zip"});
 }
 
-function numberedTitle(bytes, index) {
+function numberedTitle(bytes, index, speed = null) {
   // Operate on raw bytes so UTF-8 and Shift-JIS titles are preserved.
-  const number = String(index).padStart(3, "0");
+  const number = (speed === null ? "" : speed.toFixed(2) + "x / ") + String(index).padStart(3, "0");
   const source = byteString(bytes);
   const numbered = source.replace(/^(\s*(?:\xEF\xBB\xBF)?TITLE(?:[A-Z]{2})?\s*:[ \t]*)([^\r\n]*)/gmi,
     (_, prefix, title) => {
@@ -479,8 +492,8 @@ function numberedTitle(bytes, index) {
   return Uint8Array.from(numbered, c => c.charCodeAt(0));
 }
 
-function variantName(name, index) {
-  const suffix = new TextEncoder().encode("-randomized-" + String(index).padStart(3, "0") + ".tja");
+function variantName(name, index, speed = null) {
+  const suffix = new TextEncoder().encode("-randomized-" + (speed === null ? "" : speed.toFixed(2) + "x-") + String(index).padStart(3, "0") + ".tja");
   const out = new Uint8Array(name.length - 4 + suffix.length);
   out.set(name.subarray(0, name.length - 4));
   out.set(suffix, name.length - 4);
@@ -494,6 +507,46 @@ function hideBarlines(bytes) {
   return Uint8Array.from(result, c => c.charCodeAt(0));
 }
 
+function speedList(start, end, step) {
+  const a = Math.round(start*100), b = Math.round(end*100), d = Math.round(step*100);
+  if (![a,b,d].every(Number.isFinite) || a<50 || b>200 || a>b || d<1) throw Error("Use valid speed values from 0.50 to 2.00 and a positive step.");
+  const speeds=[]; for(let v=a;v<=b;v+=d) speeds.push(v/100);
+  return speeds;
+}
+const numberText = n => Number(n.toFixed(9)).toString();
+function speedChart(bytes, factor, waveName) {
+  let s=byteString(bytes);
+  const num="([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)";
+  const scale=(prefix,op)=>{s=s.replace(new RegExp("^("+prefix+")"+num,"gmi"),(_,p,v)=>p+numberText(op(Number(v))))};
+  scale("[ \\t]*(?:\\xEF\\xBB\\xBF)?BPM[ \\t]*:[ \\t]*",n=>n*factor);
+  scale("[ \\t]*#BPMCHANGE[ \\t]+",n=>n*factor);
+  scale("[ \\t]*(?:OFFSET|DEMOSTART)[ \\t]*:[ \\t]*",n=>n/factor);
+  scale("[ \\t]*#DELAY[ \\t]+",n=>n/factor);
+  if(waveName!==null)s=s.replace(/^([ \t]*WAVE[ \t]*:[ \t]*)[^\r\n]*/gmi,(_,p)=>p+waveName);
+  return Uint8Array.from(s,c=>c.charCodeAt(0));
+}
+function waveReference(bytes) {
+  const m=byteString(bytes).match(/^[ \t]*WAVE[ \t]*:[ \t]*([^\r\n]+)/mi);
+  return m?m[1].trim():null;
+}
+function binaryBytes(s){return Uint8Array.from(s,c=>c.charCodeAt(0))}
+function wavName(name,factor){return name.replace(/\.[^./]+$/,"")+"-speed-"+factor.toFixed(2)+"x.wav"}
+async function renderSpeedAudio(buffer,factor) {
+  const rate=44100, channels=Math.min(2,buffer.numberOfChannels);
+  const frames=Math.max(1,Math.ceil(buffer.duration/factor*rate));
+  const audio=new OfflineAudioContext(channels,frames,rate);
+  const src=audio.createBufferSource();src.buffer=buffer;src.playbackRate.value=factor;src.connect(audio.destination);src.start();
+  const rendered=await audio.startRendering();
+  const out=new Uint8Array(44+frames*channels*2),v=viewOf(out);
+  const ascii=(p,s)=>out.set(new TextEncoder().encode(s),p);
+  ascii(0,"RIFF");v.setUint32(4,out.length-8,true);ascii(8,"WAVE");ascii(12,"fmt ");v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,channels,true);v.setUint32(24,rate,true);v.setUint32(28,rate*channels*2,true);v.setUint16(32,channels*2,true);v.setUint16(34,16,true);ascii(36,"data");v.setUint32(40,out.length-44,true);
+  const arrays=Array.from({length:channels},(_,i)=>rendered.getChannelData(i));let p=44;
+  for(let i=0;i<frames;i++)for(let c=0;c<channels;c++){const x=Math.max(-1,Math.min(1,arrays[c][i]));v.setInt16(p,Math.round(x*(x<0?32768:32767)),true);p+=2}
+  return out;
+}
+const sweepInput=document.getElementById("speed-sweep");
+const speedStart=document.getElementById("speed-start"), speedEnd=document.getElementById("speed-end"), speedStep=document.getElementById("speed-step"), speedAudio=document.getElementById("speed-audio");
+const speedControls=[sweepInput,speedStart,speedEnd,speedStep,speedAudio];
 const hideBarlinesInput = document.getElementById("hide-barlines");
 const fileInput = document.getElementById("file");
 const eligibleInput = document.getElementById("eligible");
@@ -522,6 +575,8 @@ function clearResult() {
 }
 
 function settingsChanged() {
+  document.getElementById("speed-options").hidden=!sweepInput.checked;
+  if(sweepInput.checked){try{const n=speedList(speedStart.valueAsNumber,speedEnd.valueAsNumber,speedStep.valueAsNumber).length;document.getElementById("speed-plan").textContent=n+" speeds × "+countInput.value+" charts = "+n*Number(countInput.value)+" charts per source."}catch(e){document.getElementById("speed-plan").textContent=e.message}}
   singleValue.value = singleInput.value + "%";
   boostValue.value = Number(boostInput.value).toFixed(2).replace(/0$/, "");
   clearResult();
@@ -537,6 +592,8 @@ eligibleInput.addEventListener("input", settingsChanged);
 boostInput.addEventListener("input", settingsChanged);
 singleInput.addEventListener("input", settingsChanged);
 countInput.addEventListener("input", settingsChanged);
+for(const control of speedControls)control.addEventListener("change",settingsChanged);
+sweepInput.addEventListener("change",()=>{if(sweepInput.checked&&countInput.value==="1"){countInput.value=10;settingsChanged()}});
 hideBarlinesInput.addEventListener("change", settingsChanged);
 batch100.addEventListener("click", () => { countInput.value = 100; settingsChanged(); });
 const presets = document.querySelectorAll("[data-preset]");
@@ -573,7 +630,7 @@ generateButton.addEventListener("click", async () => {
   if (!file || busy || !eligibleInput.reportValidity() || !countInput.reportValidity()) return;
   clearResult();
   busy = true;
-  for (const control of [fileInput, eligibleInput, boostInput, singleInput, countInput, batch100, hideBarlinesInput, generateButton, ...presets]) control.disabled = true;
+  for (const control of [fileInput, eligibleInput, boostInput, singleInput, countInput, batch100, hideBarlinesInput, ...speedControls, generateButton, ...presets]) control.disabled = true;
   report("Randomizing…");
   const eligibility = eligibleInput.valueAsNumber;
   const boost = boostInput.valueAsNumber;
@@ -586,7 +643,43 @@ generateButton.addEventListener("click", async () => {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const results = [];
     let blob;
-    if (count > 1) {
+    if (sweepInput.checked) {
+      const speeds=speedList(speedStart.valueAsNumber,speedEnd.valueAsNumber,speedStep.valueAsNumber);
+      if(speeds.length*count>500)throw Error("Maximum 500 variants per source; reduce the speed range or chart count.");
+      const archive=/\.zip$/i.test(file.name)?openZip(bytes):null;
+      const sources=[]; const generated=[]; const cache=new Map();
+      if(archive){for(const entry of archive.entries.filter(e=>e.isChart)){sources.push({name:entry.central.subarray(46,46+viewOf(entry.central).getUint16(28,true)),flags:entry.flags&0x800,bytes:await readChartEntry(archive,entry)})}}
+      else if(/\.tja$/i.test(file.name))sources.push({name:new TextEncoder().encode(file.name),flags:0x800,bytes});
+      if(!sources.length)throw Error("No TJA charts found.");
+      let decoder=null;
+      try {
+        for(const source of sources){
+          const ref=waveReference(source.bytes),path=byteString(source.name),dir=path.slice(0,path.lastIndexOf("/")+1);
+          const originalPath=ref?dir+ref.replace(/\\/g,"/"):null;
+          let audioEntry=null;
+          if(archive&&originalPath)audioEntry=archive.entries.find(e=>byteString(e.central.subarray(46,46+viewOf(e.central).getUint16(28,true))).toLowerCase()===originalPath.toLowerCase());
+          const selected=speedAudio.files[0];
+          if(ref&&speeds.some(x=>x!==1)&&!audioEntry&&!selected)throw Error("Music not found for "+path+". Upload a ZIP containing its WAVE file, or select the music under speed options.");
+          const audioKey=audioEntry?originalPath:selected?selected.name:null;
+          const audioName=ref?ref.replace(/\\/g,"/"):null;
+          for(const speed of speeds){
+            let wave=audioName;
+            if(audioKey&&wave){
+              const target=speed===1?wave:wavName(wave,speed), full=dir+target, key=full.toLowerCase();wave=target;
+              if(!cache.has(key)&&!(speed===1&&audioEntry)){
+                const raw=audioEntry?await readChartEntry(archive,audioEntry):new Uint8Array(await selected.arrayBuffer());
+                let out=raw;
+                if(speed!==1){report("Preparing audio at "+speed.toFixed(2)+"×…");decoder??=new AudioContext();const decoded=await decoder.decodeAudioData(raw.buffer.slice(raw.byteOffset,raw.byteOffset+raw.byteLength));out=await renderSpeedAudio(decoded,speed)}
+                generated.push({name:binaryBytes(full),flags:source.flags,bytes:out});cache.set(key,true);
+              }
+            }
+            for(let i=1;i<=count;i++){const result=randomizeChart(source.bytes,eligibility,boost,suppression);results.push(result);generated.push({name:variantName(source.name,i,speed),flags:source.flags,bytes:finalize(numberedTitle(speedChart(result.bytes,speed,wave),i,speed))});}
+            report("Generated "+count+" charts at "+speed.toFixed(2)+"×.");await new Promise(resolve=>setTimeout(resolve,0));
+          }
+        }
+      }finally{if(decoder)await decoder.close()}
+      blob=batchZip(archive,generated);
+    } else if (count > 1) {
       const archive = /\.zip$/i.test(file.name) ? openZip(bytes) : null;
       const sources = [];
       if (archive) {
@@ -630,15 +723,16 @@ generateButton.addEventListener("click", async () => {
       throw new Error("Choose a .tja or .zip file.");
     }
     if (!results.some(result => result.notes)) throw new Error("The chart contains no hits numbered 1, 2, 3 or 4.");
-    outputFile = {blob, name: count > 1 ? file.name.replace(/\.[^.]+$/, "-randomized-" + count + ".zip") : file.name.replace(/(\.[^.]+)$/, "-randomized$1")};
+    outputFile = {blob, name: sweepInput.checked ? file.name.replace(/\.[^.]+$/, "-speed-sweep.zip") : count > 1 ? file.name.replace(/\.[^.]+$/, "-randomized-" + count + ".zip") : file.name.replace(/(\.[^.]+)$/, "-randomized$1")};
     showResults(results);
-    if (count > 1) status.textContent = count + " versions generated · " + results.length + " charts · " + status.textContent;
+    if (sweepInput.checked) status.textContent = results.length + " speed-sweep charts generated · " + status.textContent;
+    else if (count > 1) status.textContent = count + " versions generated · " + results.length + " charts · " + status.textContent;
     downloadButton.disabled = false;
   } catch (error) {
     report(error.message || "The chart could not be randomized.", true);
   } finally {
     busy = false;
-    for (const control of [fileInput, eligibleInput, boostInput, singleInput, countInput, batch100, hideBarlinesInput, generateButton, ...presets]) control.disabled = false;
+    for (const control of [fileInput, eligibleInput, boostInput, singleInput, countInput, batch100, hideBarlinesInput, ...speedControls, generateButton, ...presets]) control.disabled = false;
   }
 });
 
